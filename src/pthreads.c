@@ -79,6 +79,10 @@
 #define alloca _alloca
 #elif !defined(alloca) && defined(__GNUC__)
 #define alloca(s) __builtin_alloca(s)
+#elif defined(__FreeBSD__) || defined(__DragonFly__)
+/* On FreeBSD/DragonFly aarch64, <stdlib.h> (included above) already defines
+ * alloca() as a macro for __GNUC__ >= 2, so the branch above is skipped, but
+ * there is no <alloca.h> to fall back to. */
 #else
 #include <alloca.h>
 #endif
