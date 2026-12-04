@@ -276,8 +276,13 @@ static int32_t wait_on_num_active_threads(pthreadpool_t threadpool,
 }
 
 static void wait_on_work_is_done(pthreadpool_t threadpool) {
-  int32_t work_is_done =
-      pthreadpool_exchange_acquire_uint32_t(&threadpool->work_is_done, 0);
+  // Only read the flag while waiting. Spinning on an atomic exchange writes the
+  // cache line on every iteration. Where the exchange is a load-linked /
+  // store-conditional loop (e.g. LDREX/STREX on AArch32), this can starve a
+  // concurrent atomic update of the flag by the signalling thread and stall the
+  // whole pool.
+  uint32_t work_is_done =
+      pthreadpool_load_acquire_uint32_t(&threadpool->work_is_done);
 
 #if !PTHREADPOOL_USE_FUTEX
   if (!work_is_done) {
@@ -292,8 +297,7 @@ static void wait_on_work_is_done(pthreadpool_t threadpool) {
         // Use futex/condition signaling.
         pthreadpool_log_debug("thread waiting on work_is_done...");
 #if PTHREADPOOL_USE_FUTEX
-        futex_wait((pthreadpool_atomic_uint32_t*)&threadpool->work_is_done,
-                   work_is_done);
+        futex_wait(&threadpool->work_is_done, work_is_done);
 #else
         pthreadpool_cond_wait(&threadpool->completion_condvar,
                               &threadpool->completion_mutex);
@@ -301,13 +305,18 @@ static void wait_on_work_is_done(pthreadpool_t threadpool) {
       }
 
       work_is_done =
-          pthreadpool_exchange_acquire_uint32_t(&threadpool->work_is_done, 0);
+          pthreadpool_load_acquire_uint32_t(&threadpool->work_is_done);
     }
 
 #if !PTHREADPOOL_USE_FUTEX
     pthreadpool_mutex_unlock(&threadpool->completion_mutex);
   }
 #endif  // !PTHREADPOOL_USE_FUTEX
+
+  // Reset the flag for the next job. A plain store is enough: only the calling
+  // thread resets the flag, `execution_mutex` is held, and the next
+  // `signal_work_is_done` can only follow the next job being published.
+  pthreadpool_store_relaxed_uint32_t(&threadpool->work_is_done, 0);
 }
 
 static void signal_num_recruited_threads(pthreadpool_t threadpool) {
@@ -338,9 +347,8 @@ static void signal_num_active_threads(pthreadpool_t threadpool,
 }
 
 static void signal_work_is_done(pthreadpool_t threadpool) {
-  uint32_t prev_value = pthreadpool_exchange_acquire_release_uint32_t(
-      &threadpool->work_is_done, 1);
-  assert(prev_value == 0);
+  assert(pthreadpool_load_relaxed_uint32_t(&threadpool->work_is_done) == 0);
+  pthreadpool_store_release_uint32_t(&threadpool->work_is_done, 1);
 #if PTHREADPOOL_USE_FUTEX
   futex_wake_all(&threadpool->work_is_done);
 #else
