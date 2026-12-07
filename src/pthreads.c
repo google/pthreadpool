@@ -39,6 +39,15 @@
 #include <linux/futex.h>
 #include <sys/syscall.h>
 
+/*
+ * 32-bit architectures with only 64-bit time_t (for example riscv32) do not
+ * define SYS_futex. pthreadpool does not give a timeout, thus
+ * SYS_futex_time64 has the same behavior.
+ */
+#if !defined(SYS_futex) && defined(SYS_futex_time64)
+#define SYS_futex SYS_futex_time64
+#endif  // !SYS_futex && SYS_futex_time64
+
 /* Old Android NDKs do not define SYS_futex and FUTEX_PRIVATE_FLAG */
 #ifndef SYS_futex
 #define SYS_futex __NR_futex
