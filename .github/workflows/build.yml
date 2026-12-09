@@ -302,29 +302,39 @@ jobs:
       - name: Restore bazel cache
         uses: actions/cache/restore@v4
         with:
-          path: "/home/runner/.cache/bazel"
-          key: v2-${{ github.job }}
+          path: |
+            /home/runner/.cache/bazel/disk_cache
+            /home/runner/.cache/bazel/repo_cache
+          key: v3-${{ github.job }}
           restore-keys: |
-            v2-${{ github.job }}-
+            v3-${{ github.job }}-
       - name: Build and run tests
         if: ${{ inputs.run-tests }}
         env:
           CC: clang-18
           CXX: clang++-18
         run: |
-          bazel test --test_output=errors :pthreadpool_test :pthreadpool_cxx_test
+          bazel test \
+            --disk_cache=/home/runner/.cache/bazel/disk_cache \
+            --repository_cache=/home/runner/.cache/bazel/repo_cache \
+            --test_output=errors \
+            :pthreadpool_test :pthreadpool_cxx_test
         working-directory: ${{ github.workspace }}
       - name: Compress disk cache
-        # Bazel's `--disk-cache` currently grows without bounds, so we remove files
+        # Bazel's `--disk_cache` currently grows without bounds, so we remove files
         # that haven't been accessed in 7+ days manually.
         if: ${{ inputs.update-caches }}
-        run: find $HOME/.cache/bazel -type f -atime +7 -delete
+        run: |
+          mkdir -p /home/runner/.cache/bazel/disk_cache
+          find /home/runner/.cache/bazel/disk_cache -type f -atime +7 -delete
       - name: Save bazel cache
         if: ${{ inputs.update-caches }}
         uses: actions/cache/save@v4
         with:
-          path: "/home/runner/.cache/bazel"
-          key: v2-${{ github.job }}-${{ github.sha }}
+          path: |
+            /home/runner/.cache/bazel/disk_cache
+            /home/runner/.cache/bazel/repo_cache
+          key: v3-${{ github.job }}-${{ github.sha }}
 
   bazel-linux-aarch64-clang18:
     runs-on: arm-ubuntu-arm-22.04-4core
@@ -345,29 +355,39 @@ jobs:
       - name: Restore bazel cache
         uses: actions/cache/restore@v4
         with:
-          path: "/home/runner/.cache/bazel"
-          key: v2-${{ github.job }}
+          path: |
+            /home/runner/.cache/bazel/disk_cache
+            /home/runner/.cache/bazel/repo_cache
+          key: v3-${{ github.job }}
           restore-keys: |
-            v2-${{ github.job }}-
+            v3-${{ github.job }}-
       - name: Build and run tests
         if: ${{ inputs.run-tests }}
         env:
           CC: clang-18
           CXX: clang++-18
         run: |
-          bazel test --verbose_failures --test_output=errors :pthreadpool_test :pthreadpool_cxx_test
+          bazel test \
+            --disk_cache=/home/runner/.cache/bazel/disk_cache \
+            --repository_cache=/home/runner/.cache/bazel/repo_cache \
+            --verbose_failures --test_output=errors \
+            :pthreadpool_test :pthreadpool_cxx_test
         working-directory: ${{ github.workspace }}
       - name: Compress disk cache
-        # Bazel's `--disk-cache` currently grows without bounds, so we remove files
+        # Bazel's `--disk_cache` currently grows without bounds, so we remove files
         # that haven't been accessed in 7+ days manually.
         if: ${{ inputs.update-caches }}
-        run: find $HOME/.cache/bazel -type f -atime +7 -delete
+        run: |
+          mkdir -p /home/runner/.cache/bazel/disk_cache
+          find /home/runner/.cache/bazel/disk_cache -type f -atime +7 -delete
       - name: Save bazel cache
         if: ${{ inputs.update-caches }}
         uses: actions/cache/save@v4
         with:
-          path: "/home/runner/.cache/bazel"
-          key: v2-${{ github.job }}-${{ github.sha }}
+          path: |
+            /home/runner/.cache/bazel/disk_cache
+            /home/runner/.cache/bazel/repo_cache
+          key: v3-${{ github.job }}-${{ github.sha }}
 
   bazel-linux-x86_64-gcc-9:
     runs-on: ubuntu-22.04-8core
@@ -389,27 +409,39 @@ jobs:
       - name: Restore bazel cache
         uses: actions/cache/restore@v4
         with:
-          path: "/home/runner/.cache/bazel"
-          key: v2-${{ github.job }}
+          path: |
+            /home/runner/.cache/bazel/disk_cache
+            /home/runner/.cache/bazel/repo_cache
+          key: v3-${{ github.job }}
           restore-keys: |
-            v2-${{ github.job }}-
+            v3-${{ github.job }}-
       - name: Build tests
         run: |
-            bazel build ${BAZEL_DEFINES} :pthreadpool_test :pthreadpool_cxx_test
+          bazel build \
+            --disk_cache=/home/runner/.cache/bazel/disk_cache \
+            --repository_cache=/home/runner/.cache/bazel/repo_cache \
+            ${BAZEL_DEFINES} :pthreadpool_test :pthreadpool_cxx_test
         working-directory: ${{ github.workspace }}
       - name: Run tests
         if: ${{ inputs.run-tests }}
         run: |
-            bazel test ${BAZEL_DEFINES} --test_output=errors :pthreadpool_test :pthreadpool_cxx_test
+          bazel test \
+            --disk_cache=/home/runner/.cache/bazel/disk_cache \
+            --repository_cache=/home/runner/.cache/bazel/repo_cache \
+            ${BAZEL_DEFINES} --test_output=errors :pthreadpool_test :pthreadpool_cxx_test
         working-directory: ${{ github.workspace }}
       - name: Compress disk cache
-        # Bazel's `--disk-cache` currently grows without bounds, so we remove files
+        # Bazel's `--disk_cache` currently grows without bounds, so we remove files
         # that haven't been accessed in 7+ days manually.
         if: ${{ inputs.update-caches }}
-        run: find $HOME/.cache/bazel -type f -atime +7 -delete
+        run: |
+          mkdir -p /home/runner/.cache/bazel/disk_cache
+          find /home/runner/.cache/bazel/disk_cache -type f -atime +7 -delete
       - name: Save bazel cache
         if: ${{ inputs.update-caches }}
         uses: actions/cache/save@v4
         with:
-          path: "/home/runner/.cache/bazel"
-          key: v2-${{ github.job }}-${{ github.sha }}
+          path: |
+            /home/runner/.cache/bazel/disk_cache
+            /home/runner/.cache/bazel/repo_cache
+          key: v3-${{ github.job }}-${{ github.sha }}
