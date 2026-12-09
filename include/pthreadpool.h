@@ -152,8 +152,13 @@ typedef void (*pthreadpool_task_3d_tile_1d_dynamic_with_id_with_thread_t)(
 // via function pointers with void* contexts, which triggers false positives in
 // the function sanitizer when casting and calling the actual context type.
 #if defined(__clang__) && __has_attribute(no_sanitize)
+#if !defined(__apple_build_version__) && __clang_major__ >= 16
 #define PTHREADPOOL_NO_SANITIZE_FUNCTION \
-  __attribute__((no_sanitize("function")))
+  __attribute__((no_sanitize("function", "cfi", "kcfi")))
+#else
+#define PTHREADPOOL_NO_SANITIZE_FUNCTION \
+  __attribute__((no_sanitize("function", "cfi")))
+#endif
 #else
 #define PTHREADPOOL_NO_SANITIZE_FUNCTION
 #endif
