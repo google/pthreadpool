@@ -146,8 +146,7 @@ class SimpleThreadPoolExecutor : public PthreadpoolExecutor {
   }
 
  private:
-  static PTHREADPOOL_NO_SANITIZE_FUNCTION void ThreadMain(
-      SimpleThreadPoolExecutor* executor) {
+  static void ThreadMain(SimpleThreadPoolExecutor* executor) {
     Task task;
     while (true) {
       {

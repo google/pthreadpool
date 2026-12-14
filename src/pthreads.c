@@ -440,6 +440,8 @@ static uint32_t thread_wrap_up(struct pthreadpool* threadpool,
 
 static pthreadpool_thread_return_t thread_main(void* arg);
 
+static void thread_main_task(void* arg) { (void)thread_main(arg); }
+
 static void ensure_num_threads(struct pthreadpool* threadpool,
                                uint32_t thread_id) {
   struct pthreadpool_executor* executor = &threadpool->executor;
@@ -481,7 +483,7 @@ static void ensure_num_threads(struct pthreadpool* threadpool,
         // thread on an already stopped threadpool.
         pthreadpool_register_threads(threadpool, 1);
         executor->schedule(threadpool->executor_context, thread,
-                           (void (*)(void*))thread_main);
+                           thread_main_task);
         num_threads_to_start--;
       }
     }
