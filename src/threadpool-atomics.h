@@ -195,7 +195,7 @@ static inline int32_t pthreadpool_load_consume_int32_t(
   return atomic_load_explicit(address, memory_order_consume);
 }
 
-static inline uint32_t pthreadpool_load_sequentially_consistent_int32_t(
+static inline int32_t pthreadpool_load_sequentially_consistent_int32_t(
     pthreadpool_atomic_int32_t* address) {
   return atomic_load_explicit(address, memory_order_seq_cst);
 }

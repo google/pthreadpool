@@ -14,10 +14,17 @@
 #define PTHREADPOOL_USE_CPUINFO 0
 #endif
 
+#ifdef _WIN32
+#include <sdkddkver.h>
+#endif
+
 #ifndef PTHREADPOOL_USE_FUTEX
 #if defined(__linux__)
 #define PTHREADPOOL_USE_FUTEX 1
 #elif defined(__EMSCRIPTEN__)
+#define PTHREADPOOL_USE_FUTEX 1
+#elif defined(_WIN32) && defined(_WIN32_WINNT) && (_WIN32_WINNT >= 0x0602) && \
+    (!defined(WINVER) || WINVER >= 0x0602)
 #define PTHREADPOOL_USE_FUTEX 1
 #else
 #define PTHREADPOOL_USE_FUTEX 0

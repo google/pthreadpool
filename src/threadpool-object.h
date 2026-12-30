@@ -1182,12 +1182,11 @@ struct PTHREADPOOL_CACHELINE_ALIGNED pthreadpool {
   pthreadpool_cond_t num_active_threads_condvar;
 #endif
 
-#if PTHREADPOOL_USE_FUTEX
   /**
-   * Number of threads currently futex-waiting on @a num_active_threads.
+   * Number of threads currently waiting (futex or condvar) on
+   * @a num_active_threads.
    */
   pthreadpool_atomic_uint32_t num_waiting_threads;
-#endif  // PTHREADPOOL_USE_FUTEX
 
   /**
    * The ID of the job currently being run.
@@ -1207,6 +1206,12 @@ struct PTHREADPOOL_CACHELINE_ALIGNED pthreadpool {
    * Boolean value that indicates whether @a num_active_threads has become zero.
    */
   pthreadpool_atomic_uint32_t work_is_done;
+
+  /**
+   * Non-zero while the calling thread is sleeping (futex or condvar) waiting
+   * for @a work_is_done to become non-zero.
+   */
+  pthreadpool_atomic_uint32_t waiting_for_completion;
 
   /**
    * Pointer to a `pthreadpool_executor` that will handle the creation of

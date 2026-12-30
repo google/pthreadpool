@@ -33,6 +33,15 @@
 #include <threads.h>
 #endif  // PTHREADPOOL_USE_PTHREADS
 
+/* Windows-specific headers */
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <sysinfoapi.h>
+#endif
+
 /* Futex-specific headers */
 #if PTHREADPOOL_USE_FUTEX
 #if defined(__linux__)
@@ -53,20 +62,17 @@
 #include <emscripten/threading.h>
 #include <math.h>
 
+#elif defined(_WIN32)
+#include <synchapi.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "synchronization.lib")
+#endif
+
 #else
 #error \
     "Platform-specific implementation of futex_wait and futex_wake_all required"
 #endif  // defined(__linux__)
 #endif  // PTHREADPOOL_USE_FUTEX
-
-/* Windows-specific headers */
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <sysinfoapi.h>
-#endif
 
 /* Dependencies */
 #if PTHREADPOOL_USE_CPUINFO
@@ -142,6 +148,29 @@ static int futex_wake_n(pthreadpool_atomic_uint32_t* address, uint32_t n) {
 static int futex_wake_all(pthreadpool_atomic_uint32_t* address) {
   return emscripten_futex_wake((volatile void*)address, INT_MAX);
 }
+#elif defined(_WIN32)
+static int futex_wait(pthreadpool_atomic_uint32_t* address, uint32_t value) {
+  return WaitOnAddress((volatile void*)address, &value, sizeof(uint32_t),
+                       INFINITE)
+             ? 0
+             : -1;
+}
+
+static int futex_wake_n(pthreadpool_atomic_uint32_t* address, uint32_t n) {
+  if (n == INT_MAX) {
+    WakeByAddressAll((void*)address);
+    return 0;
+  }
+  for (uint32_t i = 0; i < n; i++) {
+    WakeByAddressSingle((void*)address);
+  }
+  return 0;
+}
+
+static int futex_wake_all(pthreadpool_atomic_uint32_t* address) {
+  WakeByAddressAll((void*)address);
+  return 0;
+}
 #else
 #error \
     "Platform-specific implementation of futex_wait and futex_wake_all required"
@@ -181,30 +210,34 @@ static void wait_on_num_recruited_threads(pthreadpool_t threadpool,
   uint32_t num_recruited_threads =
       pthreadpool_load_acquire_uint32_t(&threadpool->num_recruited_threads);
 
-#if !PTHREADPOOL_USE_FUTEX
-  if (num_recruited_threads != expected) {
-    pthreadpool_mutex_lock(&threadpool->completion_mutex);
-#endif  // !PTHREADPOOL_USE_FUTEX
-
-    for (size_t iter = 0; num_recruited_threads != expected; iter++) {
-      // Just spin for the first few iterations.
-      if (iter < PTHREADPOOL_SPIN_WAIT_ITERATIONS) {
-        pthreadpool_yield(iter);
-      } else {
-        pthreadpool_log_debug("waiting on %u recruited threads...",
-                              num_recruited_threads - expected);
+  for (size_t iter = 0; num_recruited_threads != expected; iter++) {
+    // Just spin for the first few iterations without holding any mutex.
+    if (iter < PTHREADPOOL_SPIN_WAIT_ITERATIONS) {
+      pthreadpool_yield(iter);
+    } else {
+      pthreadpool_log_debug("waiting on %u recruited threads...",
+                            num_recruited_threads - expected);
 #if PTHREADPOOL_USE_FUTEX
-        futex_wait(&threadpool->num_recruited_threads, num_recruited_threads);
+      futex_wait(&threadpool->num_recruited_threads, num_recruited_threads);
 #else
-        pthreadpool_cond_wait(&threadpool->completion_condvar,
-                              &threadpool->completion_mutex);
-#endif  // PTHREADPOOL_USE_FUTEX
-      }
+      pthreadpool_mutex_lock(&threadpool->completion_mutex);
       num_recruited_threads =
           pthreadpool_load_acquire_uint32_t(&threadpool->num_recruited_threads);
+      if (num_recruited_threads != expected) {
+        pthreadpool_cond_wait(&threadpool->completion_condvar,
+                              &threadpool->completion_mutex);
+      }
+      pthreadpool_mutex_unlock(&threadpool->completion_mutex);
+#endif  // PTHREADPOOL_USE_FUTEX
     }
-
+    num_recruited_threads =
+        pthreadpool_load_acquire_uint32_t(&threadpool->num_recruited_threads);
+  }
 #if !PTHREADPOOL_USE_FUTEX
+  if (threadpool->max_num_threads > 1) {
+    // Synchronize with `pthreadpool_release`'s unlock of `completion_mutex`
+    // before `pthreadpool_destroy` destroys the mutex and frees `threadpool`.
+    pthreadpool_mutex_lock(&threadpool->completion_mutex);
     pthreadpool_mutex_unlock(&threadpool->completion_mutex);
   }
 #endif  // !PTHREADPOOL_USE_FUTEX
@@ -215,61 +248,62 @@ static int32_t wait_on_num_active_threads(pthreadpool_t threadpool,
   int32_t curr_active_threads =
       pthreadpool_load_consume_int32_t(&threadpool->num_active_threads);
 
-  if (curr_active_threads <= 0) {
-#if !PTHREADPOOL_USE_FUTEX
-    pthreadpool_mutex_lock(&threadpool->num_active_threads_mutex);
-#endif  // !PTHREADPOOL_USE_FUTEX
+  for (size_t iter = 0; curr_active_threads <= 0; iter++) {
+    // Just spin for the first few iterations without holding any mutex.
+    if (!(threadpool->flags & PTHREADPOOL_FLAG_DONT_SPIN_WORKERS) &&
+        iter < PTHREADPOOL_SPIN_WAIT_ITERATIONS) {
+      pthreadpool_yield(iter);
+    }
 
-    for (size_t iter = 0; curr_active_threads <= 0; iter++) {
-      // Just spin for the first few iterations.
-      if (!(threadpool->flags & PTHREADPOOL_FLAG_DONT_SPIN_WORKERS) &&
-          iter < PTHREADPOOL_SPIN_WAIT_ITERATIONS) {
-        pthreadpool_yield(iter);
-      }
+    // If we've borrowed this thread from an executor, then we should return
+    // it to the executor instead of blocking it indefinitely.
+    else if (threadpool->executor.num_threads) {
+      return PTHREADPOOL_NUM_ACTIVE_THREADS_DONE;
+    }
 
-      // If we've borrowed this thread from an executor, then we should return
-      // it to the executor instead of blocking it indefinitely.
-      else if (threadpool->executor.num_threads) {
-        return PTHREADPOOL_NUM_ACTIVE_THREADS_DONE;
-      }
-
-      // Otherwise, put this thread to sleep until `num_waiting_threads` is
-      // larger than zero.
-      else {
+    // Otherwise, put this thread to sleep until `num_active_threads` is
+    // larger than zero.
+    else {
 #if PTHREADPOOL_USE_FUTEX
-        // First increase the `num_waiting_threads` counter and re-check
-        // `num_active_threads` thereafter to avoid slipping past calls to
-        // `signal_num_active_threads`.
-        pthreadpool_fetch_add_sequentially_consistent_uint32_t(
-            &threadpool->num_waiting_threads, 1);
-        if ((curr_active_threads = pthreadpool_load_consume_int32_t(
-                 &threadpool->num_active_threads)) <= 0) {
-          // Use futex/condition signaling.
-          pthreadpool_log_debug(
-              "thread %u waiting on change in num active threads (curr=%i)...",
-              thread_id, curr_active_threads);
-          futex_wait(
-              (pthreadpool_atomic_uint32_t*)&threadpool->num_active_threads,
-              curr_active_threads);
-        }
-        pthreadpool_decrement_fetch_acquire_release_uint32_t(
-            &threadpool->num_waiting_threads);
+      // First increase the `num_waiting_threads` counter and re-check
+      // `num_active_threads` thereafter to avoid slipping past calls to
+      // `signal_num_active_threads`.
+      pthreadpool_fetch_add_sequentially_consistent_uint32_t(
+          &threadpool->num_waiting_threads, 1);
+      if ((curr_active_threads =
+               pthreadpool_load_sequentially_consistent_int32_t(
+                   &threadpool->num_active_threads)) <= 0) {
+        // Use futex signaling.
+        pthreadpool_log_debug(
+            "thread %u waiting on change in num active threads (curr=%i)...",
+            thread_id, curr_active_threads);
+        futex_wait(
+            (pthreadpool_atomic_uint32_t*)&threadpool->num_active_threads,
+            (uint32_t)curr_active_threads);
+      }
+      pthreadpool_decrement_fetch_acquire_release_uint32_t(
+          &threadpool->num_waiting_threads);
 #else
+      pthreadpool_mutex_lock(&threadpool->num_active_threads_mutex);
+      pthreadpool_fetch_add_sequentially_consistent_uint32_t(
+          &threadpool->num_waiting_threads, 1);
+      if ((curr_active_threads =
+               pthreadpool_load_sequentially_consistent_int32_t(
+                   &threadpool->num_active_threads)) <= 0) {
         pthreadpool_log_debug(
             "thread %u waiting on change in num active threads (curr=%i)...",
             thread_id, curr_active_threads);
         pthreadpool_cond_wait(&threadpool->num_active_threads_condvar,
                               &threadpool->num_active_threads_mutex);
-#endif  // PTHREADPOOL_USE_FUTEX
       }
-
-      curr_active_threads =
-          pthreadpool_load_consume_int32_t(&threadpool->num_active_threads);
+      pthreadpool_decrement_fetch_acquire_release_uint32_t(
+          &threadpool->num_waiting_threads);
+      pthreadpool_mutex_unlock(&threadpool->num_active_threads_mutex);
+#endif  // PTHREADPOOL_USE_FUTEX
     }
 
-#if !PTHREADPOOL_USE_FUTEX
-    pthreadpool_mutex_unlock(&threadpool->num_active_threads_mutex);
-#endif  // !PTHREADPOOL_USE_FUTEX
+    curr_active_threads =
+        pthreadpool_load_consume_int32_t(&threadpool->num_active_threads);
   }
 
   return curr_active_threads;
@@ -284,34 +318,39 @@ static void wait_on_work_is_done(pthreadpool_t threadpool) {
   uint32_t work_is_done =
       pthreadpool_load_acquire_uint32_t(&threadpool->work_is_done);
 
-#if !PTHREADPOOL_USE_FUTEX
-  if (!work_is_done) {
-    pthreadpool_mutex_lock(&threadpool->completion_mutex);
-#endif  // !PTHREADPOOL_USE_FUTEX
-
-    for (size_t iter = 0; !work_is_done; iter++) {
-      // Just spin for the first few iterations.
-      if (iter < PTHREADPOOL_SPIN_WAIT_ITERATIONS) {
-        pthreadpool_yield(iter);
-      } else {
-        // Use futex/condition signaling.
-        pthreadpool_log_debug("thread waiting on work_is_done...");
+  for (size_t iter = 0; !work_is_done; iter++) {
+    // Just spin for the first few iterations without holding any mutex.
+    if (iter < PTHREADPOOL_SPIN_WAIT_ITERATIONS) {
+      pthreadpool_yield(iter);
+    } else {
+      // Use futex/condition signaling.
+      pthreadpool_log_debug("thread waiting on work_is_done...");
 #if PTHREADPOOL_USE_FUTEX
+      pthreadpool_store_sequentially_consistent_uint32_t(
+          &threadpool->waiting_for_completion, 1);
+      if ((work_is_done = pthreadpool_load_sequentially_consistent_uint32_t(
+               &threadpool->work_is_done)) == 0) {
         futex_wait(&threadpool->work_is_done, work_is_done);
+      }
+      pthreadpool_store_release_uint32_t(&threadpool->waiting_for_completion,
+                                         0);
 #else
+      pthreadpool_mutex_lock(&threadpool->completion_mutex);
+      pthreadpool_store_sequentially_consistent_uint32_t(
+          &threadpool->waiting_for_completion, 1);
+      if ((work_is_done = pthreadpool_load_sequentially_consistent_uint32_t(
+               &threadpool->work_is_done)) == 0) {
         pthreadpool_cond_wait(&threadpool->completion_condvar,
                               &threadpool->completion_mutex);
-#endif  // PTHREADPOOL_USE_FUTEX
       }
-
-      work_is_done =
-          pthreadpool_load_acquire_uint32_t(&threadpool->work_is_done);
+      pthreadpool_store_release_uint32_t(&threadpool->waiting_for_completion,
+                                         0);
+      pthreadpool_mutex_unlock(&threadpool->completion_mutex);
+#endif  // PTHREADPOOL_USE_FUTEX
     }
 
-#if !PTHREADPOOL_USE_FUTEX
-    pthreadpool_mutex_unlock(&threadpool->completion_mutex);
+    work_is_done = pthreadpool_load_acquire_uint32_t(&threadpool->work_is_done);
   }
-#endif  // !PTHREADPOOL_USE_FUTEX
 
   // Reset the flag for the next job. A plain store is enough: only the calling
   // thread resets the flag, `execution_mutex` is held, and the next
@@ -319,43 +358,43 @@ static void wait_on_work_is_done(pthreadpool_t threadpool) {
   pthreadpool_store_relaxed_uint32_t(&threadpool->work_is_done, 0);
 }
 
-static void signal_num_recruited_threads(pthreadpool_t threadpool) {
-#if PTHREADPOOL_USE_FUTEX
-  futex_wake_all(&threadpool->num_recruited_threads);
-#else
-  pthreadpool_mutex_lock(&threadpool->completion_mutex);
-  pthreadpool_cond_signal(&threadpool->completion_condvar);
-  pthreadpool_mutex_unlock(&threadpool->completion_mutex);
-#endif  // PTHREADPOOL_USE_FUTEX
-}
-
 static void signal_num_active_threads(pthreadpool_t threadpool,
                                       uint32_t max_num_waiting) {
-#if PTHREADPOOL_USE_FUTEX
   const uint32_t num_waiting_threads =
       pthreadpool_load_sequentially_consistent_uint32_t(
           &threadpool->num_waiting_threads);
   if (num_waiting_threads > max_num_waiting) {
-    futex_wake_n((pthreadpool_atomic_uint32_t*)&threadpool->num_active_threads,
-                 num_waiting_threads - max_num_waiting);
-  }
+#if PTHREADPOOL_USE_FUTEX
+    if (max_num_waiting == 0) {
+      futex_wake_all(
+          (pthreadpool_atomic_uint32_t*)&threadpool->num_active_threads);
+    } else {
+      futex_wake_n(
+          (pthreadpool_atomic_uint32_t*)&threadpool->num_active_threads,
+          num_waiting_threads - max_num_waiting);
+    }
 #else
-  pthreadpool_mutex_lock(&threadpool->num_active_threads_mutex);
-  pthreadpool_cond_broadcast(&threadpool->num_active_threads_condvar);
-  pthreadpool_mutex_unlock(&threadpool->num_active_threads_mutex);
+    pthreadpool_mutex_lock(&threadpool->num_active_threads_mutex);
+    pthreadpool_cond_broadcast(&threadpool->num_active_threads_condvar);
+    pthreadpool_mutex_unlock(&threadpool->num_active_threads_mutex);
 #endif  // PTHREADPOOL_USE_FUTEX
+  }
 }
 
 static void signal_work_is_done(pthreadpool_t threadpool) {
   assert(pthreadpool_load_relaxed_uint32_t(&threadpool->work_is_done) == 0);
-  pthreadpool_store_release_uint32_t(&threadpool->work_is_done, 1);
+  pthreadpool_store_sequentially_consistent_uint32_t(&threadpool->work_is_done,
+                                                     1);
+  if (pthreadpool_load_sequentially_consistent_uint32_t(
+          &threadpool->waiting_for_completion) != 0) {
 #if PTHREADPOOL_USE_FUTEX
-  futex_wake_all(&threadpool->work_is_done);
+    futex_wake_all(&threadpool->work_is_done);
 #else
-  pthreadpool_mutex_lock(&threadpool->completion_mutex);
-  pthreadpool_cond_signal(&threadpool->completion_condvar);
-  pthreadpool_mutex_unlock(&threadpool->completion_mutex);
+    pthreadpool_mutex_lock(&threadpool->completion_mutex);
+    pthreadpool_cond_signal(&threadpool->completion_condvar);
+    pthreadpool_mutex_unlock(&threadpool->completion_mutex);
 #endif  // PTHREADPOOL_USE_FUTEX
+  }
 }
 
 static void pthreadpool_register_threads(pthreadpool_t threadpool,
@@ -368,10 +407,27 @@ static void pthreadpool_release(pthreadpool_t threadpool) {
   // If we're the last pending thread of a "done" threadpool, signal for
   // any waiting cleanup and bail before anything else can go wrong (e.g.
   // the `threadpool` might get cleaned up).
+#if PTHREADPOOL_USE_FUTEX
+  // Capture the futex address as an integer before decrementing so we do not
+  // evaluate `threadpool` after releasing the last recruited thread (at which
+  // point `pthreadpool_destroy` may observe 0 and free `threadpool`).
+  const uintptr_t num_recruited_threads_addr =
+      (uintptr_t)&threadpool->num_recruited_threads;
   if (pthreadpool_decrement_fetch_acquire_release_uint32_t(
           &threadpool->num_recruited_threads) == 0) {
-    signal_num_recruited_threads(threadpool);
+    futex_wake_all((pthreadpool_atomic_uint32_t*)num_recruited_threads_addr);
   }
+#else
+  // Hold `completion_mutex` across the decrement and signal so
+  // `wait_on_num_recruited_threads` cannot observe 0 and destroy
+  // `completion_mutex` before this thread finishes unlocking it.
+  pthreadpool_mutex_lock(&threadpool->completion_mutex);
+  if (pthreadpool_decrement_fetch_acquire_release_uint32_t(
+          &threadpool->num_recruited_threads) == 0) {
+    pthreadpool_cond_signal(&threadpool->completion_condvar);
+  }
+  pthreadpool_mutex_unlock(&threadpool->completion_mutex);
+#endif  // PTHREADPOOL_USE_FUTEX
 }
 
 static void run_thread_function(struct pthreadpool* threadpool,
@@ -839,10 +895,12 @@ void pthreadpool_destroy(struct pthreadpool* threadpool) {
     /* Release resources */
     pthreadpool_mutex_destroy(&threadpool->execution_mutex);
 #if !PTHREADPOOL_USE_FUTEX
-    pthreadpool_mutex_destroy(&threadpool->num_active_threads_mutex);
-    pthreadpool_cond_destroy(&threadpool->num_active_threads_condvar);
-    pthreadpool_mutex_destroy(&threadpool->completion_mutex);
-    pthreadpool_cond_destroy(&threadpool->completion_condvar);
+    if (threadpool->max_num_threads > 1) {
+      pthreadpool_mutex_destroy(&threadpool->num_active_threads_mutex);
+      pthreadpool_cond_destroy(&threadpool->num_active_threads_condvar);
+      pthreadpool_mutex_destroy(&threadpool->completion_mutex);
+      pthreadpool_cond_destroy(&threadpool->completion_condvar);
+    }
 #endif
 
 #if PTHREADPOOL_USE_CPUINFO

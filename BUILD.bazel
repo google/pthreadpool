@@ -108,6 +108,12 @@ cc_library(
             "-s ALLOW_BLOCKING_ON_MAIN_THREAD=1",
             "-s PTHREAD_POOL_SIZE=8",
         ],
+        ":windows_x86_64": [
+            "-DEFAULTLIB:synchronization.lib",
+        ],
+        ":windows_arm64": [
+            "-DEFAULTLIB:synchronization.lib",
+        ],
         "//conditions:default": [],
     }),
     strip_include_prefix = "include",
