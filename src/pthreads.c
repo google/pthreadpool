@@ -33,6 +33,11 @@
 #include <threads.h>
 #endif  // PTHREADPOOL_USE_PTHREADS
 
+#if defined(__linux__)
+#include <errno.h>
+#include <sched.h>
+#endif
+
 /* Windows-specific headers */
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -640,7 +645,51 @@ static pthreadpool_thread_return_t thread_main(void* arg) {
   return 0;
 }
 
+#if defined(__linux__) && defined(CPU_COUNT)
+static size_t get_sched_affinity_cpus(void) {
+  cpu_set_t affinity;
+  if (sched_getaffinity(0, sizeof(affinity), &affinity) == 0) {
+    const int count = CPU_COUNT(&affinity);
+    if (count > 0) {
+      return (size_t)count;
+    }
+  }
+#if defined(CPU_ALLOC) && defined(CPU_ALLOC_SIZE) && defined(CPU_COUNT_S) && \
+    defined(CPU_FREE)
+  else if (errno == EINVAL) {
+    for (size_t max_cpus = (size_t)CPU_SETSIZE * 2; max_cpus <= 65536;
+         max_cpus *= 2) {
+      cpu_set_t* dynamic_affinity = CPU_ALLOC(max_cpus);
+      if (dynamic_affinity == NULL) {
+        break;
+      }
+      const size_t set_size = CPU_ALLOC_SIZE(max_cpus);
+      const int rc = sched_getaffinity(0, set_size, dynamic_affinity);
+      const int err = errno;
+      const int count = rc == 0 ? CPU_COUNT_S(set_size, dynamic_affinity) : 0;
+      CPU_FREE(dynamic_affinity);
+      if (rc == 0) {
+        return count > 0 ? (size_t)count : 0;
+      }
+      if (err != EINVAL) {
+        break;
+      }
+    }
+  }
+#endif
+  return 0;
+}
+#endif
+
 static size_t get_num_cpus(void) {
+#if defined(__linux__) && defined(CPU_COUNT)
+  // The calling thread may be restricted to a subset of the online CPUs,
+  // e.g. when only some cores can execute 32-bit Arm code.
+  const size_t affinity_cpus = get_sched_affinity_cpus();
+  if (affinity_cpus > 0) {
+    return affinity_cpus;
+  }
+#endif
 #if PTHREADPOOL_USE_CPUINFO
   return cpuinfo_get_processors_count();
 #elif defined(_SC_NPROCESSORS_ONLN)
