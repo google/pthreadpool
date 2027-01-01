@@ -9,6 +9,10 @@
 
 #include <pthreadpool.h>
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>  // NOLINT
@@ -148,6 +152,99 @@ TEST(CreateAndDestroy, MultiThreadPool) {
   ASSERT_TRUE(threadpool);
   pthreadpool_destroy(threadpool);
 }
+
+#if defined(__linux__) && defined(CPU_COUNT)
+static int FixedExecutorNumThreads(void* context) {
+  return *static_cast<const int*>(context);
+}
+
+static void UnusedExecutorSchedule(void*, void*, void (*)(void*)) {}
+
+TEST(CreateAndDestroy, OnlyAutomaticSizingUsesAffinity) {
+  const char* skip_reason = nullptr;
+  size_t single_auto = 0;
+  size_t single_explicit = 0;
+  size_t single_v2_auto = 0;
+  bool tested_pair = false;
+  size_t pair_auto = 0;
+  size_t pair_explicit = 0;
+  size_t pair_v2_auto = 0;
+
+  // Pin a temporary thread so the test runner keeps its original affinity.
+  std::thread([&] {
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+      skip_reason = "Cannot read CPU affinity";
+      return;
+    }
+    std::vector<int> cpus;
+    for (int cpu = 0; cpu < CPU_SETSIZE && cpus.size() < 2; ++cpu) {
+      if (CPU_ISSET(cpu, &allowed)) {
+        cpus.push_back(cpu);
+      }
+    }
+    if (cpus.empty()) {
+      skip_reason = "No CPUs in affinity mask";
+      return;
+    }
+
+    int executor_threads = 4;
+    struct pthreadpool_executor executor = {FixedExecutorNumThreads,
+                                            UnusedExecutorSchedule};
+
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(cpus[0], &mask);
+    if (sched_setaffinity(0, sizeof(mask), &mask) != 0) {
+      skip_reason = "Cannot restrict CPU affinity";
+      return;
+    }
+
+    auto_pthreadpool_t auto1(pthreadpool_create(0), pthreadpool_destroy);
+    ASSERT_NE(auto1, nullptr);
+    single_auto = pthreadpool_get_threads_count(auto1.get());
+    auto_pthreadpool_t explicit1(pthreadpool_create(2), pthreadpool_destroy);
+    ASSERT_NE(explicit1, nullptr);
+    single_explicit = pthreadpool_get_threads_count(explicit1.get());
+    auto_pthreadpool_t v2_1(
+        pthreadpool_create_v2(&executor, &executor_threads, 0),
+        pthreadpool_destroy);
+    ASSERT_NE(v2_1, nullptr);
+    single_v2_auto = pthreadpool_get_threads_count(v2_1.get());
+
+    if (cpus.size() >= 2) {
+      CPU_SET(cpus[1], &mask);
+      if (sched_setaffinity(0, sizeof(mask), &mask) == 0) {
+        tested_pair = true;
+        auto_pthreadpool_t auto2(pthreadpool_create(0), pthreadpool_destroy);
+        ASSERT_NE(auto2, nullptr);
+        pair_auto = pthreadpool_get_threads_count(auto2.get());
+        auto_pthreadpool_t explicit2(pthreadpool_create(3),
+                                     pthreadpool_destroy);
+        ASSERT_NE(explicit2, nullptr);
+        pair_explicit = pthreadpool_get_threads_count(explicit2.get());
+        auto_pthreadpool_t v2_2(
+            pthreadpool_create_v2(&executor, &executor_threads, 0),
+            pthreadpool_destroy);
+        ASSERT_NE(v2_2, nullptr);
+        pair_v2_auto = pthreadpool_get_threads_count(v2_2.get());
+      }
+    }
+  }).join();
+
+  if (skip_reason != nullptr) {
+    GTEST_SKIP() << skip_reason;
+  }
+  EXPECT_EQ(single_auto, 1u);
+  EXPECT_EQ(single_explicit, 2u);
+  EXPECT_EQ(single_v2_auto, 1u);
+  if (tested_pair) {
+    EXPECT_EQ(pair_auto, 2u);
+    EXPECT_EQ(pair_explicit, 3u);
+    EXPECT_EQ(pair_v2_auto, 2u);
+  }
+}
+#endif
 
 static void ComputeNothing1D(void*, size_t) {}
 

@@ -181,8 +181,9 @@ struct pthreadpool_executor {
  * Create a thread pool with the specified number of threads.
  *
  * @param  threads_count  the number of threads in the thread pool.
- *    A value of 0 has special interpretation: it creates a thread pool with as
- *    many threads as there are logical processors in the system.
+ *    A value of 0 uses the number of logical processors in the system.
+ *    On Linux, this uses the calling thread's CPU affinity at creation
+ *    time when available.
  *
  * @return  A pointer to an opaque thread pool object if the call is
  *    successful, or NULL pointer if the call failed.
@@ -205,10 +206,9 @@ pthreadpool_t pthreadpool_create(size_t threads_count);
  *                          `pthreadpool_parallelize_*` function.
  * @param executor_context  A pointer to the context that will be passed to the
  *                          functions in the @a executor object.
- * @param max_num_thread    The maximum number of threads in the thread pool.
- *                          A value of 0 has special interpretation: it creates
- *                          a thread pool with as many threads as there are
- *                          logical processors in the system.
+ * @param max_num_threads   The maximum number of threads in the thread pool.
+ *                          A value of 0 uses the same limit as
+ *                          @a pthreadpool_create(0).
  *
  * @return  A pointer to an opaque thread pool object if the call is
  *    successful, or NULL pointer if the call failed.
